@@ -1,0 +1,183 @@
+name: digiconnect
+
+# Local development only. See docs/deployment.md for the production story
+# (this Compose file is intentionally not it -- spec §45 asks for Docker
+# Compose "for local development", and production hardening is Phase 13).
+#
+# Run with the standalone `docker-compose` binary, not the `docker compose`
+# plugin -- this environment only has the former installed (see
+# docs/development.md).
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-digiconnect}
+      POSTGRES_USER: ${POSTGRES_USER:-digiconnect}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-digiconnect_local_dev}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infrastructure/docker/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [digiconnect]
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [digiconnect]
+
+  backend:
+    build:
+      context: ./apps/api
+      dockerfile: ../../infrastructure/docker/api.Dockerfile
+    # Match the host UID so files `php artisan make:*` creates on the
+    # bind-mounted source are editable on the host afterward, instead of
+    # coming out root-owned (found the hard way -- see docs/development.md).
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      # UID 1000 has no passwd entry inside the image, so tools like
+      # tinker/psysh that want a writable config dir need HOME set
+      # explicitly.
+      HOME: /tmp
+    # No env_file/environment block here on purpose: apps/api/.env is
+    # bind-mounted in below, and Laravel reads it itself at boot. Injecting
+    # the same values a second time as real container env vars would make
+    # them win over phpunit.xml's own <env force="true"> test-database
+    # overrides (Laravel's env() checks $_ENV/$_SERVER, which env_file/
+    # environment populate, before it checks putenv(), which is all
+    # phpunit.xml can set) -- found and fixed during Phase 1 verification.
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - ./apps/api:/var/www/html
+      - api_vendor:/var/www/html/vendor
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [digiconnect]
+
+  # Same image/source as `backend` -- Laravel Horizon (spec §3/§45) needs
+  # its own long-running process, separate from the HTTP server.
+  worker:
+    build:
+      context: ./apps/api
+      dockerfile: ../../infrastructure/docker/api.Dockerfile
+    # Match the host UID so files `php artisan make:*` creates on the
+    # bind-mounted source are editable on the host afterward, instead of
+    # coming out root-owned (found the hard way -- see docs/development.md).
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      # UID 1000 has no passwd entry inside the image, so tools like
+      # tinker/psysh that want a writable config dir need HOME set
+      # explicitly.
+      HOME: /tmp
+    command: ["php", "artisan", "horizon"]
+    volumes:
+      - ./apps/api:/var/www/html
+      - api_vendor:/var/www/html/vendor
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [digiconnect]
+
+  # Same image/source as `backend` -- runs Laravel's scheduler (spec §3/
+  # §45). No scheduled tasks are registered yet in Phase 1; this just
+  # keeps the process/container wired up for when they are.
+  scheduler:
+    build:
+      context: ./apps/api
+      dockerfile: ../../infrastructure/docker/api.Dockerfile
+    # Match the host UID so files `php artisan make:*` creates on the
+    # bind-mounted source are editable on the host afterward, instead of
+    # coming out root-owned (found the hard way -- see docs/development.md).
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      # UID 1000 has no passwd entry inside the image, so tools like
+      # tinker/psysh that want a writable config dir need HOME set
+      # explicitly.
+      HOME: /tmp
+    command: ["php", "artisan", "schedule:work"]
+    volumes:
+      - ./apps/api:/var/www/html
+      - api_vendor:/var/www/html/vendor
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [digiconnect]
+
+  python-ai:
+    build:
+      context: ./apps/intelligence
+      dockerfile: ../../infrastructure/docker/intelligence.Dockerfile
+    # Match the host UID -- same reasoning as backend/frontend above.
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      HOME: /tmp
+    # No env_file: apps/intelligence/.env is bind-mounted below and
+    # pydantic-settings reads it directly (see api.Dockerfile comment above
+    # for why not to double-inject).
+    ports:
+      - "${PYTHON_AI_PORT:-8001}:8001"
+    volumes:
+      - ./apps/intelligence:/app
+    networks: [digiconnect]
+
+  frontend:
+    build:
+      context: ./apps/web
+      dockerfile: ../../infrastructure/docker/web.Dockerfile
+    # Match the host UID -- same reasoning as backend above: Next.js can
+    # write generated files (e.g. next-env.d.ts) into the bind-mounted
+    # source, and those should come out host-editable too.
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    # No env_file: apps/web/.env.local is bind-mounted below and Next.js
+    # reads it directly. This one override is intentional (see comment).
+    environment:
+      HOME: /tmp
+      # The browser calls this directly, so it needs the HOST-mapped
+      # backend port, not the container-internal one.
+      NEXT_PUBLIC_API_URL: http://localhost:${BACKEND_PORT:-8000}/api/v1
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+    # .next is NOT a named volume (unlike vendor/node_modules above): a
+    # fresh named volume mount point is always root-owned by Docker
+    # regardless of the container's `user:`, which broke `next dev`'s
+    # writes under UID 1000 -- found the hard way. Plain bind mount avoids
+    # that whole class of issue since the container creates it under its
+    # own UID directly on the host.
+    volumes:
+      - ./apps/web:/app
+      - web_node_modules:/app/node_modules
+    depends_on:
+      - backend
+    networks: [digiconnect]
+
+networks:
+  digiconnect:
+    driver: bridge
+
+volumes:
+  pgdata:
+  redis_data:
+  api_vendor:
+  web_node_modules:

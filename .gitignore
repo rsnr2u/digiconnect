@@ -1,0 +1,13 @@
+# Root-level ignores. Each app also has its own .gitignore for
+# app-specific tooling (node_modules, vendor, __pycache__, etc.) -- this
+# covers what's specific to the repo root.
+
+.env
+!.env.example
+
+.DS_Store
+*.log
+
+# Docker volumes are never bind-mounted to the repo, but keep this here in
+# case a future contributor points one at a local directory by mistake.
+/.docker-data/

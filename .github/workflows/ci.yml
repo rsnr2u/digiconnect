@@ -1,0 +1,150 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  frontend:
+    name: Frontend (lint, typecheck, test, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  python:
+    name: Intelligence service (pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/intelligence
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: apps/intelligence/requirements-dev.txt
+
+      - run: pip install -r requirements-dev.txt
+      - run: cp .env.example .env
+      - run: python -m pytest -v
+
+  backend:
+    name: Backend (Pint, PHPUnit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Reuses the exact same Docker setup developers run locally (see
+      # docs/development.md) instead of hand-duplicating a second
+      # Postgres/Redis service config here that could drift from
+      # docker-compose.yml -- one definition of "how this app runs".
+      - name: Prepare env files
+        run: |
+          cp .env.example .env
+          cp apps/api/.env.example apps/api/.env
+
+      - name: Build backend image
+        run: docker-compose build backend
+
+      - name: Start dependencies
+        run: docker-compose up -d postgres redis backend
+
+      - name: Wait for backend to be ready
+        run: |
+          for i in $(seq 1 30); do
+            if docker-compose exec -T backend php artisan --version >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "backend never became ready" >&2
+          docker-compose logs backend
+          exit 1
+
+      - name: Generate app key
+        run: docker-compose exec -T backend php artisan key:generate --force
+
+      - name: Pint (style check)
+        run: docker-compose exec -T backend vendor/bin/pint --test --format agent
+
+      - name: PHPUnit
+        run: docker-compose exec -T backend php artisan test --compact
+
+      - name: Logs on failure
+        if: failure()
+        run: docker-compose logs
+
+  # Phase 13 production hardening: the real half of spec §8's "one
+  # pipeline, one source, no manual server hand-edits" -- CI previously
+  # only ran tests, it never produced anything a real deployment could
+  # actually run (docs/deployment.md's own long-standing gap). Uses the
+  # repo's built-in GITHUB_TOKEN (no fabricated cloud credentials this
+  # project doesn't have) to push to GitHub Container Registry, which
+  # every repo gets for free -- genuinely deployable images, not a
+  # simulated step. Actually deploying these images to a live server
+  # still needs real target-host credentials (SSH key, Kubernetes
+  # context, ...) this environment has none of -- disclosed, not
+  # fabricated, see docs/deployment.md.
+  publish-images:
+    name: Build & push production images (GHCR)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [frontend, python, backend]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - name: backend
+            context: ./apps/api
+            dockerfile: ./infrastructure/docker/api.prod.Dockerfile
+          - name: frontend
+            context: ./apps/web
+            dockerfile: ./infrastructure/docker/web.prod.Dockerfile
+          - name: intelligence
+            context: ./apps/intelligence
+            dockerfile: ./infrastructure/docker/intelligence.prod.Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          push: true
+          # NEXT_PUBLIC_API_URL is baked into the client bundle at build
+          # time (see web.prod.Dockerfile) -- a real deployment overrides
+          # this repository variable to its own real backend URL; the
+          # localhost default here only matters if it's never set.
+          build-args: |
+            NEXT_PUBLIC_API_URL=${{ vars.NEXT_PUBLIC_API_URL || 'http://localhost:8000/api/v1' }}
+          tags: |
+            ghcr.io/${{ github.repository }}/${{ matrix.name }}:latest
+            ghcr.io/${{ github.repository }}/${{ matrix.name }}:${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}

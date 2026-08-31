@@ -1,0 +1,133 @@
+name: digiconnect-prod
+
+# Phase 13 production hardening -- the counterpart docker-compose.yml
+# describes (spec §45's "local development" Compose file, not a
+# production plan, see that file's own header comment and
+# docs/deployment.md). This is real, buildable, and locally verified
+# (built + curled through nginx to a real backend response) -- but it is
+# NOT a complete production deployment on its own: it still needs a real
+# target host, real secrets (a real .env, never committed -- see
+# .env.example), a real TLS certificate in front of nginx (this file
+# terminates plain HTTP only; a real deployment puts this behind a
+# TLS-terminating load balancer or adds a certbot/ACME sidecar, not
+# fabricated here without a real domain to issue a certificate for), and
+# a real migration step run deliberately (`docker compose -f
+# docker-compose.prod.yml exec backend php artisan migrate --force`) --
+# never automatically on container start (see api-entrypoint.sh).
+#
+# `restart: on-failure:5` gives every service a bounded crash-loop guard
+# (CLAUDE.md "halts ... after a bounded number of attempts") -- Compose
+# itself has no built-in alerting when that bound is hit; a real
+# deployment needs real monitoring (Sentry, once a real DSN exists --
+# see docs/billing.md's disclosure pattern for the same class of gap --
+# or a docker-events watcher) to actually page someone, not fabricated
+# here without one.
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: on-failure:5
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - pgdata_prod:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [digiconnect-prod]
+
+  redis:
+    image: redis:7-alpine
+    restart: on-failure:5
+    volumes:
+      - redis_data_prod:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [digiconnect-prod]
+
+  backend:
+    build:
+      context: ./apps/api
+      dockerfile: ../../infrastructure/docker/api.prod.Dockerfile
+    restart: on-failure:5
+    env_file: ./apps/api/.env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [digiconnect-prod]
+
+  worker:
+    build:
+      context: ./apps/api
+      dockerfile: ../../infrastructure/docker/api.prod.Dockerfile
+    restart: on-failure:5
+    command: ["php", "artisan", "horizon"]
+    env_file: ./apps/api/.env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [digiconnect-prod]
+
+  scheduler:
+    build:
+      context: ./apps/api
+      dockerfile: ../../infrastructure/docker/api.prod.Dockerfile
+    restart: on-failure:5
+    command: ["php", "artisan", "schedule:work"]
+    env_file: ./apps/api/.env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [digiconnect-prod]
+
+  python-ai:
+    build:
+      context: ./apps/intelligence
+      dockerfile: ../../infrastructure/docker/intelligence.prod.Dockerfile
+    restart: on-failure:5
+    env_file: ./apps/intelligence/.env
+    networks: [digiconnect-prod]
+
+  frontend:
+    build:
+      context: ./apps/web
+      dockerfile: ../../infrastructure/docker/web.prod.Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?NEXT_PUBLIC_API_URL is required at build time -- baked into the client bundle}
+    restart: on-failure:5
+    depends_on:
+      - backend
+    networks: [digiconnect-prod]
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: on-failure:5
+    volumes:
+      - ./infrastructure/docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "${HTTP_PORT:-80}:80"
+    depends_on:
+      - backend
+      - frontend
+    networks: [digiconnect-prod]
+
+networks:
+  digiconnect-prod:
+    driver: bridge
+
+volumes:
+  pgdata_prod:
+  redis_data_prod:

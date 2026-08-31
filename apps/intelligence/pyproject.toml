@@ -1,0 +1,10 @@
+[project]
+name = "digiconnect-intelligence"
+version = "0.1.0"
+description = "DIGICONNECT crawler, SEO analysis, and AI orchestration service."
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
